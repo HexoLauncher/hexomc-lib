@@ -265,10 +265,10 @@ where
     let mut cache: HashMap<(String, Option<String>), ResolvedMod> = HashMap::new();
     for _ in 0..128 {
         let mut next_pins = root();
-        let mut queue = VecDeque::from([project_id.to_string()]);
+        let mut queue = VecDeque::from([(project_id.to_string(), true)]);
         let mut visited = HashSet::new();
         let mut selected = Vec::new();
-        while let Some(project) = queue.pop_front() {
+        while let Some((project, required)) = queue.pop_front() {
             if !visited.insert(project.clone()) {
                 continue;
             }
@@ -285,16 +285,27 @@ where
                     .cloned(),
             );
             if !cache.contains_key(&key) {
-                let resolved = fetch(project.clone(), key.1.clone())
-                    .await
-                    .map_err(|e| problem(format!("{project}: {e}")))?;
-                cache.insert(key.clone(), resolved);
+                match fetch(project.clone(), key.1.clone()).await {
+                    Ok(resolved) => {
+                        cache.insert(key.clone(), resolved);
+                    }
+                    Err(_) if !required => {
+                        visited.remove(&project);
+                        continue;
+                    }
+                    Err(e) => return Err(problem(format!("{project}: {e}"))),
+                }
             }
             let dependencies = cache[&key].dependencies.clone();
             for dep in dependencies.iter().filter(|d| wanted(d.relation)) {
+                let dep_required = dep.relation == DependencyRelation::Required;
                 let dep_project = match (&dep.project_id, &dep.version_id) {
                     (Some(id), _) => id.clone(),
-                    (None, Some(id)) => fetch(String::new(), Some(id.clone())).await?.project_id,
+                    (None, Some(id)) => match fetch(String::new(), Some(id.clone())).await {
+                        Ok(resolved) => resolved.project_id,
+                        Err(_) if !dep_required => continue,
+                        Err(e) => return Err(e),
+                    },
                     _ => {
                         return Err(problem(format!(
                             "{project}: a dependency has no project or version"
@@ -304,7 +315,7 @@ where
                 if let Some(id) = &dep.version_id {
                     add_pin(&mut next_pins, &dep_project, id)?;
                 }
-                queue.push_back(dep_project);
+                queue.push_back((dep_project, dep_required));
             }
             selected.push(key);
         }
@@ -480,6 +491,46 @@ mod tests {
             assert_eq!(result.iter().filter(|m| m.project_id == "lib").count(), 1);
             assert_eq!(result[0].project_id, "main");
         }
+    }
+
+    #[tokio::test]
+    async fn unresolvable_optional_dependencies_are_skipped() {
+        let fetch = |project: String, _| {
+            std::future::ready(match project.as_str() {
+                "main" => Ok(node(
+                    "main",
+                    "1",
+                    vec![
+                        dep("lib", None, Required),
+                        dep("fabric-only", None, Optional),
+                    ],
+                )),
+                "lib" => Ok(node("lib", "1", vec![])),
+                _ => Err(problem("no downloadable version for 1.21.1")),
+            })
+        };
+        let result = resolve_graph_with("main", "1", true, fetch).await.unwrap();
+        assert_eq!(
+            result
+                .iter()
+                .map(|m| m.project_id.as_str())
+                .collect::<Vec<_>>(),
+            ["main", "lib"]
+        );
+
+        let required = resolve_graph_with("main", "1", true, |project, _| {
+            std::future::ready(match project.as_str() {
+                "main" => Ok(node(
+                    "main",
+                    "1",
+                    vec![dep("shared", None, Optional), dep("lib", None, Required)],
+                )),
+                "lib" => Ok(node("lib", "1", vec![dep("shared", None, Required)])),
+                _ => Err(problem("no downloadable version for 1.21.1")),
+            })
+        })
+        .await;
+        assert!(matches!(required, Err(HexoError::Dependency(_))));
     }
 
     #[tokio::test]

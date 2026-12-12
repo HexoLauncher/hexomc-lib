@@ -23,7 +23,7 @@ pub fn no_progress() -> ProgressFn {
 pub trait LoaderInstaller: Send + Sync {
     fn loader_type(&self) -> LoaderType;
 
-    /// Versions of this loader available for the given MC version.
+    /// Versions of this loader available for the given MC version, newest first.
     /// Vanilla returns an empty vec (versions come from the MC manifest).
     async fn available_versions(&self, mc_version: &str) -> Result<Vec<String>>;
 
@@ -138,7 +138,9 @@ impl LoaderInstaller for ForgeInstaller {
     }
 
     async fn available_versions(&self, mc_version: &str) -> Result<Vec<String>> {
-        crate::install::forge::get_forge_versions(mc_version).await
+        let mut versions = crate::install::forge::get_forge_versions(mc_version).await?;
+        versions.reverse();
+        Ok(versions)
     }
 
     async fn install(
@@ -182,7 +184,9 @@ impl LoaderInstaller for NeoForgeInstaller {
     }
 
     async fn available_versions(&self, mc_version: &str) -> Result<Vec<String>> {
-        crate::install::neoforge::get_neoforge_versions(mc_version).await
+        let mut versions = crate::install::neoforge::get_neoforge_versions(mc_version).await?;
+        versions.reverse();
+        Ok(versions)
     }
 
     async fn install(
