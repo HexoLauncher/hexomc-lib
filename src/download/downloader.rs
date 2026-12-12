@@ -1,14 +1,23 @@
 use futures::stream::{self, StreamExt};
+use reqwest::{header, Client, Response, StatusCode};
 use sha1::{Digest, Sha1};
 use sha2::Sha256;
+use std::io::SeekFrom;
+use std::ops::Range;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::OnceLock;
+use std::time::Duration;
 use tokio::fs;
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncSeekExt, AsyncWriteExt};
 
 use crate::error::{HexoError, Result};
 
 const MAX_RETRIES: u32 = 3;
 const ASSETS_URL: &str = "https://resources.download.minecraft.net";
+const SEGMENT_THRESHOLD: u64 = 4 * 1024 * 1024;
+const SEGMENT_COUNT: u64 = 8;
+static CLIENT: OnceLock<Client> = OnceLock::new();
 
 #[derive(Debug, Clone)]
 pub struct DownloadTask {
@@ -107,14 +116,21 @@ where
         fs::create_dir_all(parent).await?;
     }
 
-    let client = reqwest::Client::new();
+    let client = CLIENT.get_or_init(|| {
+        Client::builder()
+            .connect_timeout(Duration::from_secs(10))
+            .read_timeout(Duration::from_secs(30))
+            .http1_only()
+            .build()
+            .expect("failed to build download client")
+    });
     let temp_path = temporary_sibling(&task.path, "download");
     let urls = super::mirror::candidate_urls(&task.url);
     let mut last_err = None;
 
     for attempt in 0..MAX_RETRIES.max(urls.len() as u32) {
         let url = &urls[(attempt as usize).min(urls.len() - 1)];
-        match try_download(&client, url, &temp_path, &progress).await {
+        match try_download(client, url, &temp_path, &progress).await {
             Ok(()) => {
                 let mut temp_task = task.clone();
                 temp_task.path = temp_path.clone();
@@ -168,23 +184,122 @@ async fn replace_file(source: &Path, destination: &Path) -> Result<()> {
     Ok(())
 }
 
-async fn try_download<F>(
-    client: &reqwest::Client,
-    url: &str,
-    path: &Path,
-    progress: &F,
-) -> Result<()>
+async fn try_download<F>(client: &Client, url: &str, path: &Path, progress: &F) -> Result<()>
 where
     F: Fn(usize, usize) + Send + Sync,
 {
     let response = client.get(url).send().await?.error_for_status()?;
+    let total = response.content_length().unwrap_or(0);
+    let ranged = response
+        .headers()
+        .get(header::ACCEPT_RANGES)
+        .is_some_and(|value| value.as_bytes().eq_ignore_ascii_case(b"bytes"));
+    if total < SEGMENT_THRESHOLD || !ranged {
+        return download_stream(response, path, progress).await;
+    }
+
+    let final_url = response.url().as_str().to_owned();
+    let segment_size = total / SEGMENT_COUNT;
+    fs::File::create(path).await?.set_len(total).await?;
+    progress(0, total as usize);
+    let downloaded = AtomicU64::new(0);
+    let report_chunk = |len| {
+        let done = downloaded.fetch_add(len, Ordering::Relaxed) + len;
+        progress(done as usize, total as usize);
+    };
+    let mut first = Some(response);
+    let segments = (0..SEGMENT_COUNT).map(|index| {
+        let start = index * segment_size;
+        let end = if index == SEGMENT_COUNT - 1 {
+            total
+        } else {
+            start + segment_size
+        };
+        download_segment(
+            client,
+            &final_url,
+            first.take(),
+            path,
+            start..end,
+            &report_chunk,
+        )
+    });
+
+    futures::future::try_join_all(segments).await?;
+    Ok(())
+}
+
+async fn request_range(client: &Client, url: &str, range: Range<u64>) -> Result<Response> {
+    let response = client
+        .get(url)
+        .header(
+            header::RANGE,
+            format!("bytes={}-{}", range.start, range.end - 1),
+        )
+        .send()
+        .await?
+        .error_for_status()?;
+    if response.status() != StatusCode::PARTIAL_CONTENT {
+        return Err(HexoError::DownloadFailed {
+            url: url.to_string(),
+        });
+    }
+    Ok(response)
+}
+
+async fn download_segment(
+    client: &Client,
+    url: &str,
+    mut response: Option<Response>,
+    path: &Path,
+    range: Range<u64>,
+    report_chunk: &impl Fn(u64),
+) -> Result<()> {
+    let mut file = fs::OpenOptions::new().write(true).open(path).await?;
+    let mut position = range.start;
+    let mut failures = 0;
+    while position < range.end {
+        let result = async {
+            let response = match response.take() {
+                Some(response) => response,
+                None => request_range(client, url, position..range.end).await?,
+            };
+            file.seek(SeekFrom::Start(position)).await?;
+            let mut stream = response.bytes_stream();
+            while position < range.end {
+                let Some(chunk) = stream.next().await else {
+                    break;
+                };
+                let chunk = chunk?;
+                let len = chunk.len().min((range.end - position) as usize);
+                file.write_all(&chunk[..len]).await?;
+                position += len as u64;
+                report_chunk(len as u64);
+            }
+            Result::Ok(())
+        }
+        .await;
+        if let Err(error) = result {
+            failures += 1;
+            if failures == MAX_RETRIES {
+                return Err(error);
+            }
+        }
+    }
+    file.flush().await?;
+    Ok(())
+}
+
+async fn download_stream<F>(response: Response, path: &Path, progress: &F) -> Result<()>
+where
+    F: Fn(usize, usize) + Send + Sync,
+{
     let total = response.content_length().unwrap_or(0) as usize;
     let mut downloaded = 0usize;
     progress(0, total);
     let mut file = fs::File::create(path).await?;
     let mut stream = response.bytes_stream();
 
-    use futures::StreamExt as _;
     while let Some(chunk) = stream.next().await {
         let chunk = chunk?;
         file.write_all(&chunk).await?;
@@ -277,21 +392,166 @@ mod tests {
     }
 
     async fn serve(responses: Vec<(u16, &'static str)>) -> (String, tokio::task::JoinHandle<()>) {
-        use tokio::io::AsyncReadExt;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}/archive", listener.local_addr().unwrap());
         let handle = tokio::spawn(async move {
             for (status, body) in responses {
                 let (mut socket, _) = listener.accept().await.unwrap();
-                let mut request = Vec::new();
-                while !request.ends_with(b"\r\n\r\n") {
-                    request.push(socket.read_u8().await.unwrap());
-                }
+                assert_eq!(read_range(&mut socket).await, None);
                 let response = format!("HTTP/1.1 {status} Test\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
                 socket.write_all(response.as_bytes()).await.unwrap();
             }
         });
         (url, handle)
+    }
+
+    async fn read_range(socket: &mut tokio::net::TcpStream) -> Option<Range<usize>> {
+        use tokio::io::AsyncReadExt;
+
+        let mut request = Vec::new();
+        while !request.ends_with(b"\r\n\r\n") {
+            request.push(socket.read_u8().await.unwrap());
+        }
+        let request = std::str::from_utf8(&request).unwrap();
+        request
+            .lines()
+            .filter_map(|line| line.split_once(':'))
+            .find_map(|(name, value)| {
+                if !name.eq_ignore_ascii_case("range") {
+                    return None;
+                }
+                let (start, end) = value
+                    .trim()
+                    .strip_prefix("bytes=")
+                    .unwrap()
+                    .split_once('-')
+                    .unwrap();
+                Some(start.parse::<usize>().unwrap()..end.parse::<usize>().unwrap() + 1)
+            })
+    }
+
+    #[derive(Clone, Copy, PartialEq)]
+    enum RangeMode {
+        Unsupported,
+        Supported,
+        Interrupted,
+    }
+
+    fn partial_headers(range: &Range<usize>, total: usize) -> String {
+        format!(
+            "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {}-{}/{total}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            range.start,
+            range.end - 1,
+            range.len()
+        )
+    }
+
+    async fn serve_large(
+        data: std::sync::Arc<[u8]>,
+        mode: RangeMode,
+    ) -> (String, tokio::task::JoinHandle<()>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/archive", listener.local_addr().unwrap());
+        let handle = tokio::spawn(async move {
+            let (mut initial, _) = listener.accept().await.unwrap();
+            assert_eq!(read_range(&mut initial).await, None);
+            let total = data.len();
+            let accept_ranges = if mode == RangeMode::Unsupported {
+                ""
+            } else {
+                "Accept-Ranges: bytes\r\n"
+            };
+            let headers = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {total}\r\n{accept_ranges}Connection: close\r\n\r\n"
+            );
+            let body = data.clone();
+            let initial = tokio::spawn(async move {
+                initial.write_all(headers.as_bytes()).await.unwrap();
+                let _ = initial.write_all(&body).await;
+            });
+            if mode == RangeMode::Unsupported {
+                initial.await.unwrap();
+                return;
+            }
+
+            let mut segments = Vec::new();
+            for _ in 1..SEGMENT_COUNT {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let range = read_range(&mut socket).await.unwrap();
+                socket
+                    .write_all(partial_headers(&range, total).as_bytes())
+                    .await
+                    .unwrap();
+                segments.push((socket, range));
+            }
+            let mut interrupted = None;
+            for (mut socket, range) in segments.into_iter().rev() {
+                if mode == RangeMode::Interrupted && range.end == total {
+                    let half = range.start + range.len() / 2;
+                    socket.write_all(&data[range.start..half]).await.unwrap();
+                    interrupted = Some(half);
+                } else {
+                    socket.write_all(&data[range]).await.unwrap();
+                }
+            }
+            if let Some(half) = interrupted {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let range = read_range(&mut socket).await.unwrap();
+                assert_eq!(range, half..total);
+                socket
+                    .write_all(partial_headers(&range, total).as_bytes())
+                    .await
+                    .unwrap();
+                socket.write_all(&data[range]).await.unwrap();
+            }
+            initial.await.unwrap();
+        });
+        (url, handle)
+    }
+
+    async fn assert_large_download(mode: RangeMode) {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("archive");
+        let total = SEGMENT_THRESHOLD as usize + 13;
+        let data: std::sync::Arc<[u8]> = (0..total).map(|index| (index % 251) as u8).collect();
+        let (url, server) = serve_large(data.clone(), mode).await;
+        let task = DownloadTask::new(url, &path)
+            .with_sha1(sha1_of(&data))
+            .with_sha256(hex::encode(Sha256::digest(&data)));
+        let events = std::sync::Mutex::new(Vec::new());
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            download_file_with_progress(&task, |done, size| {
+                events.lock().unwrap().push((done, size));
+            }),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        server.await.unwrap();
+        assert_eq!(fs::read(path).await.unwrap(), &*data);
+        let events = events.into_inner().unwrap();
+        assert_eq!(events.first(), Some(&(0, total)));
+        assert_eq!(events.last(), Some(&(total, total)));
+        assert!(events
+            .iter()
+            .all(|(done, size)| *size == total && *done <= total));
+        assert!(events.windows(2).all(|pair| pair[0].0 <= pair[1].0));
+    }
+
+    #[tokio::test]
+    async fn large_download_uses_parallel_ranges() {
+        assert_large_download(RangeMode::Supported).await;
+    }
+
+    #[tokio::test]
+    async fn large_download_streams_when_ranges_are_not_advertised() {
+        assert_large_download(RangeMode::Unsupported).await;
+    }
+
+    #[tokio::test]
+    async fn interrupted_segment_resumes_from_its_offset() {
+        assert_large_download(RangeMode::Interrupted).await;
     }
 
     #[tokio::test]
