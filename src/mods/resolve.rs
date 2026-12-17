@@ -204,8 +204,9 @@ impl Browser {
         }
     }
 
-    /// Resolve a mod version and all of its required (and, with `include_optional`,
-    /// optional) dependencies. The requested mod comes first in the result.
+    /// Resolve a mod version and all of its required dependencies, plus, with
+    /// `include_optional`, the optional dependencies of the requested mod itself. The
+    /// requested mod comes first in the result.
     pub async fn resolve_dependencies(
         &self,
         platform: Platform,
@@ -256,9 +257,9 @@ where
     Fut: Future<Output = Result<ResolvedMod>>,
 {
     let root = || BTreeMap::from([(project_id.to_string(), version_id.to_string())]);
-    let wanted = |relation: DependencyRelation| {
+    let wanted = |relation: DependencyRelation, from_root: bool| {
         relation == DependencyRelation::Required
-            || (include_optional && relation == DependencyRelation::Optional)
+            || (include_optional && from_root && relation == DependencyRelation::Optional)
     };
 
     let mut pins = root();
@@ -297,8 +298,9 @@ where
                 }
             }
             let dependencies = cache[&key].dependencies.clone();
-            for dep in dependencies.iter().filter(|d| wanted(d.relation)) {
-                let dep_required = dep.relation == DependencyRelation::Required;
+            let from_root = project == project_id;
+            for dep in dependencies.iter().filter(|d| wanted(d.relation, from_root)) {
+                let dep_required = required && dep.relation == DependencyRelation::Required;
                 let dep_project = match (&dep.project_id, &dep.version_id) {
                     (Some(id), _) => id.clone(),
                     (None, Some(id)) => match fetch(String::new(), Some(id.clone())).await {
@@ -531,6 +533,47 @@ mod tests {
         })
         .await;
         assert!(matches!(required, Err(HexoError::Dependency(_))));
+    }
+
+    #[tokio::test]
+    async fn only_the_requested_mod_pulls_in_optional_dependencies() {
+        let result = resolve_graph_with("main", "1", true, |project, _| {
+            std::future::ready(Ok(match project.as_str() {
+                "main" => node("main", "1", vec![dep("lib", None, Required), dep("viewer", None, Optional)]),
+                "lib" => node("lib", "1", vec![dep("lib-extra", None, Optional)]),
+                "viewer" => node("viewer", "1", vec![dep("viewer-extra", None, Optional)]),
+                _ => panic!("unexpected dependency: {project}"),
+            }))
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            result
+                .iter()
+                .map(|m| m.project_id.as_str())
+                .collect::<Vec<_>>(),
+            ["main", "lib", "viewer"]
+        );
+    }
+
+    #[tokio::test]
+    async fn requirements_below_an_optional_dependency_stay_optional() {
+        let result = resolve_graph_with("main", "1", true, |project, _| {
+            std::future::ready(match project.as_str() {
+                "main" => Ok(node("main", "1", vec![dep("viewer", None, Optional)])),
+                "viewer" => Ok(node("viewer", "1", vec![dep("old-plugin", None, Required)])),
+                _ => Err(problem("no downloadable version for 1.21.1")),
+            })
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            result
+                .iter()
+                .map(|m| m.project_id.as_str())
+                .collect::<Vec<_>>(),
+            ["main", "viewer"]
+        );
     }
 
     #[tokio::test]

@@ -61,6 +61,25 @@ pub async fn install_fabric(
     instance_name: &str,
     base_dir: &Path,
 ) -> Result<()> {
+    install_fabric_with_progress(
+        mc_version,
+        loader_version,
+        instance_name,
+        base_dir,
+        crate::install::loader::no_progress(),
+    )
+    .await
+}
+
+/// [`install_fabric`] that reports each stage through `progress`.
+pub async fn install_fabric_with_progress(
+    mc_version: &str,
+    loader_version: &str,
+    instance_name: &str,
+    base_dir: &Path,
+    progress: crate::install::loader::ProgressFn,
+) -> Result<()> {
+    progress(0, 2, "fetching Fabric profile");
     let instance_dir = base_dir.join("instance").join(instance_name);
     let lib_dir = base_dir.join("libraries");
 
@@ -87,7 +106,9 @@ pub async fn install_fabric(
         });
     }
 
-    download_batch(tasks, 8, |_, _| {}).await?;
+    let total = tasks.len();
+    let report = progress.clone();
+    download_batch(tasks, 8, move |done, _| report(done, total, "downloading Fabric libraries")).await?;
 
     // Prepend Fabric's JVM args.
     if let Some(jvm_args) = &profile.arguments.jvm {

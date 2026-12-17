@@ -8,7 +8,8 @@ pub use curseforge::{
     curseforge_fingerprint, file_curseforge_fingerprint, CfFingerprintMatch, CurseForgeClient,
 };
 pub use detector::{
-    detect_mods, read_mod_icon, read_mod_info, DependencyKind, ModDependency, ModInfo, ModLoader,
+    detect_mods, jar_dependencies, read_mod_icon, read_mod_info, DependencyKind, JarDependencies,
+    ModDependency, ModInfo, ModLoader,
 };
 pub use modrinth::{ModrinthClient, MrProject, MrVersion};
 pub use resolve::{

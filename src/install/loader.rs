@@ -97,7 +97,7 @@ impl LoaderInstaller for FabricInstaller {
         mc_version: &str,
         instance_name: &str,
         base_dir: &Path,
-        _progress: ProgressFn,
+        progress: ProgressFn,
     ) -> Result<()> {
         let loader_ver = match &self.loader_version {
             Some(v) => v.clone(),
@@ -111,7 +111,14 @@ impl LoaderInstaller for FabricInstaller {
                     .unwrap_or_default()
             }
         };
-        crate::install::fabric::install_fabric(mc_version, &loader_ver, instance_name, base_dir).await
+        crate::install::fabric::install_fabric_with_progress(
+            mc_version,
+            &loader_ver,
+            instance_name,
+            base_dir,
+            progress,
+        )
+        .await
     }
 }
 
@@ -148,14 +155,15 @@ impl LoaderInstaller for ForgeInstaller {
         mc_version: &str,
         instance_name: &str,
         base_dir: &Path,
-        _progress: ProgressFn,
+        progress: ProgressFn,
     ) -> Result<()> {
-        crate::install::forge::install_forge(
+        crate::install::forge::install_forge_with_progress(
             mc_version,
             self.forge_version.as_deref(),
             instance_name,
             &self.java_path,
             base_dir,
+            progress,
         )
         .await
     }
@@ -194,14 +202,15 @@ impl LoaderInstaller for NeoForgeInstaller {
         mc_version: &str,
         instance_name: &str,
         base_dir: &Path,
-        _progress: ProgressFn,
+        progress: ProgressFn,
     ) -> Result<()> {
-        crate::install::neoforge::install_neoforge(
+        crate::install::neoforge::install_neoforge_with_progress(
             mc_version,
             self.neoforge_version.as_deref(),
             instance_name,
             &self.java_path,
             base_dir,
+            progress,
         )
         .await
     }

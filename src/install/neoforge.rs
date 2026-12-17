@@ -3,7 +3,11 @@ use xml::reader::{EventReader, XmlEvent};
 
 use crate::{
     error::{HexoError, Result},
-    install::{forge::install_forge_like, vanilla::LoaderType},
+    install::{
+        forge::install_forge_like,
+        loader::{no_progress, ProgressFn},
+        vanilla::LoaderType,
+    },
 };
 
 const NEOFORGE_MAVEN_BASE: &str =
@@ -37,15 +41,33 @@ pub async fn install_neoforge(
     java_path: &Path,
     base_dir: &Path,
 ) -> Result<()> {
-    let versions = get_neoforge_versions(mc_version).await?;
-    let nf_ver = if let Some(v) = neoforge_version {
-        v.to_string()
-    } else {
-        // List is ordered oldest -> newest.
-        versions
+    install_neoforge_with_progress(
+        mc_version,
+        neoforge_version,
+        instance_name,
+        java_path,
+        base_dir,
+        no_progress(),
+    )
+    .await
+}
+
+/// [`install_neoforge`] that reports each stage through `progress`.
+pub async fn install_neoforge_with_progress(
+    mc_version: &str,
+    neoforge_version: Option<&str>,
+    instance_name: &str,
+    java_path: &Path,
+    base_dir: &Path,
+    progress: ProgressFn,
+) -> Result<()> {
+    let nf_ver = match neoforge_version {
+        Some(v) => v.to_string(),
+        None => get_neoforge_versions(mc_version)
+            .await?
             .into_iter()
             .last()
-            .ok_or_else(|| HexoError::VersionNotFound(format!("NeoForge for {}", mc_version)))?
+            .ok_or_else(|| HexoError::VersionNotFound(format!("NeoForge for {}", mc_version)))?,
     };
 
     let installer_url = format!(
@@ -61,6 +83,7 @@ pub async fn install_neoforge(
         java_path,
         base_dir,
         LoaderType::NeoForge,
+        progress,
     )
     .await
 }

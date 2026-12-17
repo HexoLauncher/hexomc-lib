@@ -8,6 +8,7 @@ use tokio::fs;
 use crate::{
     download::{download_batch, download_file, verify_sha1, DownloadTask},
     error::{HexoError, Result},
+    install::loader::{no_progress, ProgressFn},
     install::vanilla::{native_key_for_platform, InstanceConfig, LibEntry, LoaderType, NativeEntry},
     version::manifest::{check_library_rule, fetch_version_manifest, Rule},
 };
@@ -131,15 +132,33 @@ pub async fn install_forge(
     java_path: &Path,
     base_dir: &Path,
 ) -> Result<()> {
-    let versions = get_forge_versions(mc_version).await?;
-    let forge_ver = if let Some(v) = forge_version {
-        v.to_string()
-    } else {
-        // List is ordered oldest -> newest.
-        versions
+    install_forge_with_progress(
+        mc_version,
+        forge_version,
+        instance_name,
+        java_path,
+        base_dir,
+        no_progress(),
+    )
+    .await
+}
+
+/// [`install_forge`] that reports each stage through `progress`.
+pub async fn install_forge_with_progress(
+    mc_version: &str,
+    forge_version: Option<&str>,
+    instance_name: &str,
+    java_path: &Path,
+    base_dir: &Path,
+    progress: ProgressFn,
+) -> Result<()> {
+    let forge_ver = match forge_version {
+        Some(v) => v.to_string(),
+        None => get_forge_versions(mc_version)
+            .await?
             .into_iter()
             .last()
-            .ok_or_else(|| HexoError::VersionNotFound(format!("Forge for {}", mc_version)))?
+            .ok_or_else(|| HexoError::VersionNotFound(format!("Forge for {}", mc_version)))?,
     };
 
     // Version strings already include the mc prefix (e.g. "1.7.10-10.13.4.1614-1.7.10").
@@ -156,11 +175,13 @@ pub async fn install_forge(
         java_path,
         base_dir,
         LoaderType::Forge,
+        progress,
     )
     .await
 }
 
 
+#[allow(clippy::too_many_arguments)]
 pub async fn install_forge_like(
     mc_version: &str,
     loader_version: &str,
@@ -169,18 +190,26 @@ pub async fn install_forge_like(
     java_path: &Path,
     base_dir: &Path,
     loader_type: LoaderType,
+    progress: ProgressFn,
 ) -> Result<()> {
+    let label = loader_label(&loader_type);
     let instance_dir = base_dir.join("instance").join(instance_name);
     let lib_dir = base_dir.join("libraries");
     let temp_dir = base_dir.join("temp").join(loader_version);
     fs::create_dir_all(&temp_dir).await?;
 
-    let installer_path = temp_dir.join("forge-installer.jar");
-    let download = download_file(&DownloadTask::new(installer_url, &installer_path)).await;
+    progress(0, 4, &format!("downloading {label} installer"));
+    let installer_path = installer_cache_path(base_dir, installer_url);
+    let mut task = DownloadTask::new(installer_url, &installer_path);
+    if let Some(sha1) = fetch_maven_sha1(installer_url).await {
+        task = task.with_sha1(sha1);
+    }
+    let download = download_file(&task).await;
     if loader_type == LoaderType::Forge && matches!(&download, Err(HexoError::Network(error))
         if error.status() == Some(reqwest::StatusCode::NOT_FOUND))
     {
         if let Some(classifier) = super::forge_jarmod::classifier(mc_version) {
+            let _ = fs::remove_dir_all(&temp_dir).await;
             return super::forge_jarmod::install(mc_version, loader_version, classifier, instance_name, base_dir).await;
         }
     }
@@ -190,49 +219,95 @@ pub async fn install_forge_like(
     let profile_value: serde_json::Value =
         read_json_from_zip(&installer_path, "install_profile.json").await?;
     if profile_value.get("versionInfo").is_some() {
+        progress(1, 4, &format!("downloading {label} libraries"));
         let legacy: LegacyInstallProfile = serde_json::from_value(profile_value)?;
         let result =
             install_forge_legacy(&installer_path, &legacy, instance_name, base_dir).await;
         let _ = fs::remove_dir_all(&temp_dir).await;
         return result;
     }
+    let profile_key = sha1_hex(profile_value.to_string().as_bytes());
     let install_profile: ForgeInstallProfile = serde_json::from_value(profile_value)?;
     let result = install_forge_modern(
         &installer_path,
         &install_profile,
+        &profile_key,
         &instance_dir,
         &lib_dir,
         java_path,
         &temp_dir,
         loader_type,
+        progress,
     )
     .await;
     let _ = fs::remove_dir_all(&temp_dir).await;
     result
 }
 
+fn loader_label(loader_type: &LoaderType) -> &'static str {
+    match loader_type {
+        LoaderType::NeoForge => "NeoForge",
+        _ => "Forge",
+    }
+}
+
+/// Installers are kept between installs so a repair does not download them again.
+fn installer_cache_path(base_dir: &Path, installer_url: &str) -> PathBuf {
+    let name = installer_url
+        .rsplit('/')
+        .next()
+        .filter(|name| !name.is_empty() && !name.contains(['\\', ':']))
+        .unwrap_or("installer.jar");
+    base_dir.join("cache").join("loader-installers").join(name)
+}
+
+async fn fetch_maven_sha1(url: &str) -> Option<String> {
+    let text = crate::download::mirror::get_text(&reqwest::Client::new(), &format!("{url}.sha1"))
+        .await
+        .ok()?;
+    let sha1 = text.split_whitespace().next()?.to_ascii_lowercase();
+    (sha1.len() == 40 && sha1.bytes().all(|b| b.is_ascii_hexdigit())).then_some(sha1)
+}
+
+fn sha1_hex(bytes: &[u8]) -> String {
+    use sha1::{Digest, Sha1};
+    hex::encode(Sha1::digest(bytes))
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn install_forge_modern(
     installer_path: &Path,
     install_profile: &ForgeInstallProfile,
+    profile_key: &str,
     instance_dir: &Path,
     lib_dir: &Path,
     java_path: &Path,
     temp_dir: &Path,
     loader_type: LoaderType,
+    progress: ProgressFn,
 ) -> Result<()> {
+    let label = loader_label(&loader_type);
     let mut config = InstanceConfig::load(instance_dir).await?;
+    progress(1, 4, &format!("downloading {label} libraries"));
     prepare_forge_libraries(installer_path, &install_profile.libraries, lib_dir, false).await?;
 
-    if install_profile.processors.iter().any(|processor| {
-        processor.sides.as_ref().is_none_or(|sides| sides.iter().any(|side| side == "client"))
-    }) {
+    let client_processors: Vec<&ForgeProcessor> = install_profile
+        .processors
+        .iter()
+        .filter(|processor| {
+            processor.sides.as_ref().is_none_or(|sides| sides.iter().any(|side| side == "client"))
+        })
+        .collect();
+    let marker = processor_marker_path(lib_dir, profile_key);
+    if !client_processors.is_empty() && !processor_outputs_intact(&marker).await {
+        progress(2, 4, &format!("running {label} processors"));
         let lzma_path = temp_dir.join("client.lzma");
         extract_file_from_zip(installer_path, "data/client.lzma", &lzma_path).await?;
         let mc_jar = instance_dir.join(format!("{}.jar", config.version_id));
-        if install_profile.processors.iter().any(|processor| {
-            processor.sides.as_ref().is_none_or(|sides| sides.iter().any(|side| side == "client"))
-                && processor.args.windows(2).any(|args| args == ["--task", "DEOBF_REALMS"])
-        }) {
+        if client_processors
+            .iter()
+            .any(|processor| processor.args.windows(2).any(|args| args == ["--task", "DEOBF_REALMS"]))
+        {
             let manifest = fetch_version_manifest().await?;
             let version = manifest
                 .versions
@@ -243,8 +318,10 @@ async fn install_forge_modern(
                 .with_sha1(&version.sha1);
             download_file(&metadata).await?;
         }
+        let total = client_processors.len();
+        let message = format!("running {label} processors");
         run_processors(
-            &install_profile.processors,
+            &client_processors,
             &install_profile.data,
             installer_path,
             &lzma_path,
@@ -252,10 +329,13 @@ async fn install_forge_modern(
             lib_dir,
             java_path,
             temp_dir,
+            |done| progress(done, total, &message),
         )
         .await?;
+        write_processor_marker(&marker, &install_profile.data, lib_dir).await?;
     }
 
+    progress(3, 4, &format!("finalizing {label}"));
     let version_json: ForgeVersionJson =
         read_json_from_zip(installer_path, "version.json").await?;
 
@@ -273,6 +353,57 @@ async fn install_forge_modern(
     config.lib_list = new_lib_entries;
     prepare_forge_compatibility(&mut config, lib_dir, instance_dir).await?;
     config.save(instance_dir).await
+}
+
+/// Files the processors generated, recorded after a successful run so a repair can skip them.
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct ProcessorMarker {
+    files: Vec<(PathBuf, String)>,
+}
+
+fn processor_marker_path(lib_dir: &Path, profile_key: &str) -> PathBuf {
+    lib_dir.join(".processed").join(format!("{profile_key}.json"))
+}
+
+async fn processor_outputs_intact(marker: &Path) -> bool {
+    let Ok(text) = fs::read_to_string(marker).await else {
+        return false;
+    };
+    let Ok(marker) = serde_json::from_str::<ProcessorMarker>(&text) else {
+        return false;
+    };
+    if marker.files.is_empty() {
+        return false;
+    }
+    for (path, sha1) in &marker.files {
+        if !verify_sha1(path, sha1).await {
+            return false;
+        }
+    }
+    true
+}
+
+async fn write_processor_marker(
+    marker: &Path,
+    data: &HashMap<String, ForgeDataEntry>,
+    lib_dir: &Path,
+) -> Result<()> {
+    let mut files = Vec::new();
+    for entry in data.values() {
+        let Some(name) = entry.client.strip_prefix('[').and_then(|v| v.strip_suffix(']')) else {
+            continue;
+        };
+        let path = resolve_maven_path(lib_dir, name);
+        if let Ok(bytes) = fs::read(&path).await {
+            files.push((path, sha1_hex(&bytes)));
+        }
+    }
+    files.sort();
+    if let Some(parent) = marker.parent() {
+        fs::create_dir_all(parent).await?;
+    }
+    fs::write(marker, serde_json::to_vec(&ProcessorMarker { files })?).await?;
+    Ok(())
 }
 
 /// Prepare verified compatibility files for Forge builds with older runtime dependencies.
@@ -489,7 +620,7 @@ fn legacy_library_downloads(
 
 #[allow(clippy::too_many_arguments)]
 async fn run_processors(
-    processors: &[ForgeProcessor],
+    processors: &[&ForgeProcessor],
     data: &HashMap<String, ForgeDataEntry>,
     installer_path: &Path,
     lzma_path: &Path,
@@ -497,6 +628,7 @@ async fn run_processors(
     lib_dir: &Path,
     java_path: &Path,
     temp_dir: &Path,
+    progress: impl Fn(usize),
 ) -> Result<()> {
     let mut rargs: HashMap<String, String> = HashMap::new();
 
@@ -518,13 +650,8 @@ async fn run_processors(
     rargs.insert("{MINECRAFT_JAR}".to_string(), path_str(mc_jar));
     rargs.insert("{BINPATCH}".to_string(), path_str(lzma_path));
 
-    for proc in processors {
-        if let Some(sides) = &proc.sides {
-            if !sides.contains(&"client".to_string()) {
-                continue;
-            }
-        }
-
+    for (index, proc) in processors.iter().enumerate() {
+        progress(index);
         let proc_jar = resolve_maven_path_from_name(lib_dir, &proc.jar)?;
         let main_class = get_jar_main_class(&proc_jar)?;
 
@@ -566,8 +693,9 @@ async fn run_processors(
             const CREATE_NO_WINDOW: u32 = 0x0800_0000;
             command.creation_flags(CREATE_NO_WINDOW);
         }
-        let output = command
-            .output()
+        let output = tokio::task::spawn_blocking(move || command.output())
+            .await
+            .map_err(|e| HexoError::ProcessorFailed(e.to_string()))?
             .map_err(|e| HexoError::ProcessorFailed(e.to_string()))?;
 
         if !output.status.success() {
@@ -578,6 +706,7 @@ async fn run_processors(
             )));
         }
     }
+    progress(processors.len());
 
     Ok(())
 }
@@ -823,8 +952,8 @@ mod tests {
             libraries: vec![library], processors: vec![], data: HashMap::new(),
         };
         install_forge_modern(
-            &installer, &profile, &instance, &libraries,
-            Path::new("java-must-not-run"), root.path(), LoaderType::Forge,
+            &installer, &profile, "test", &instance, &libraries,
+            Path::new("java-must-not-run"), root.path(), LoaderType::Forge, no_progress(),
         ).await.unwrap();
         let config = InstanceConfig::load(&instance).await.unwrap();
         assert_eq!(config.loader_type, LoaderType::Forge);
@@ -901,7 +1030,7 @@ mod tests {
         install_forge_like(
             "1.12.2", "1.12.2-14.23.5.2864",
             "https://maven.minecraftforge.net/net/minecraftforge/forge/1.12.2-14.23.5.2864/forge-1.12.2-14.23.5.2864-installer.jar",
-            "test", Path::new("java-must-not-run"), root.path(), LoaderType::Forge,
+            "test", Path::new("java-must-not-run"), root.path(), LoaderType::Forge, no_progress(),
         ).await.unwrap();
         let config = InstanceConfig::load(&instance).await.unwrap();
         assert_eq!(config.main_class, "net.minecraft.launchwrapper.Launch");

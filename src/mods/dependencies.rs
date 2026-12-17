@@ -75,7 +75,8 @@ pub fn inspect_mod_dependencies(
             report.unrecognized_files.push(file_name);
             continue;
         };
-        for (id, version) in super::detector::provided_mod_ids(&entry.path(), &info) {
+        let (ids, dependencies) = super::detector::jar_contents(&entry.path(), &info);
+        for (id, version) in ids {
             providers
                 .entry(id.to_ascii_lowercase())
                 .or_default()
@@ -86,7 +87,7 @@ pub fn inspect_mod_dependencies(
                 });
         }
         if is_enabled {
-            enabled.push(info);
+            enabled.push((info, dependencies));
         }
     }
     for matches in providers.values_mut() {
@@ -96,8 +97,8 @@ pub fn inspect_mod_dependencies(
                 .then(a.file_name.cmp(&b.file_name))
         });
     }
-    for info in enabled {
-        for dependency in info.dependencies {
+    for (info, dependencies) in enabled {
+        for dependency in dependencies {
             let candidates = providers.get(&dependency.mod_id.to_ascii_lowercase());
             let status = if runtime_ids
                 .iter()
@@ -156,6 +157,74 @@ mod tests {
             .unwrap();
         jar.write_all(metadata.as_bytes()).unwrap();
         jar.finish().unwrap();
+    }
+
+    fn neoforge_toml(id: &str, dependencies: &[(&str, &str)]) -> String {
+        let mut toml = format!("modLoader=\"javafml\"\n[[mods]]\nmodId=\"{id}\"\nversion=\"1\"\n");
+        for (dependency, kind) in dependencies {
+            toml.push_str(&format!(
+                "[[dependencies.{id}]]\nmodId=\"{dependency}\"\ntype=\"{kind}\"\n"
+            ));
+        }
+        toml
+    }
+
+    fn jar_bytes(entries: &[(&str, Vec<u8>)]) -> Vec<u8> {
+        let mut jar = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        for (name, bytes) in entries {
+            jar.start_file(*name, zip::write::SimpleFileOptions::default())
+                .unwrap();
+            jar.write_all(bytes).unwrap();
+        }
+        jar.finish().unwrap().into_inner()
+    }
+
+    #[test]
+    fn nested_jars_contribute_their_dependencies() {
+        let mods = tempfile::tempdir().unwrap();
+        let engine = jar_bytes(&[(
+            "META-INF/neoforge.mods.toml",
+            neoforge_toml("engine", &[("ldlib2", "required"), ("core", "required")]).into_bytes(),
+        )]);
+        let core = jar_bytes(&[(
+            "META-INF/neoforge.mods.toml",
+            neoforge_toml("core", &[]).into_bytes(),
+        )]);
+        let outer = jar_bytes(&[
+            (
+                "META-INF/neoforge.mods.toml",
+                neoforge_toml("addon", &[("engine", "required"), ("terminals", "optional")])
+                    .into_bytes(),
+            ),
+            (
+                "META-INF/jarjar/metadata.json",
+                br#"{"jars":[{"path":"META-INF/jarjar/engine.jar"},{"path":"META-INF/jarjar/core.jar"}]}"#
+                    .to_vec(),
+            ),
+            ("META-INF/jarjar/engine.jar", engine),
+            ("META-INF/jarjar/core.jar", core),
+        ]);
+        fs::write(mods.path().join("addon.jar"), outer).unwrap();
+
+        let found = crate::mods::detector::jar_dependencies(&mods.path().join("addon.jar")).unwrap();
+        assert!(found.provided.iter().any(|id| id == "engine"));
+        let kinds: BTreeMap<_, _> = found
+            .dependencies
+            .iter()
+            .map(|d| (d.mod_id.as_str(), d.kind))
+            .collect();
+        assert_eq!(kinds.get("ldlib2"), Some(&DependencyKind::Required));
+        assert_eq!(kinds.get("terminals"), Some(&DependencyKind::Optional));
+        assert!(!kinds.contains_key("engine") && !kinds.contains_key("core"));
+
+        let report = inspect_mod_dependencies(mods.path(), &[]).unwrap();
+        let ldlib = report
+            .relationships
+            .iter()
+            .find(|edge| edge.dependency_id == "ldlib2")
+            .unwrap();
+        assert_eq!(ldlib.status, DependencyStatus::Missing);
+        assert_eq!(ldlib.file_name, "addon.jar");
     }
 
     #[test]

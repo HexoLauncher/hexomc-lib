@@ -24,9 +24,9 @@ pub use download::mirror::{
 
 pub use install::vanilla::{install_vanilla, InstanceConfig, LoaderType, LibEntry, NativeEntry};
 pub use install::arm64_mac::{ensure_arm64_lwjgl, is_arm64_mac, Arm64Fixes};
-pub use install::fabric::{install_fabric, get_fabric_loader_versions};
-pub use install::forge::{install_forge, get_forge_versions};
-pub use install::neoforge::{install_neoforge, get_neoforge_versions};
+pub use install::fabric::{install_fabric, install_fabric_with_progress, get_fabric_loader_versions};
+pub use install::forge::{install_forge, install_forge_with_progress, get_forge_versions};
+pub use install::neoforge::{install_neoforge, install_neoforge_with_progress, get_neoforge_versions};
 
 pub use install::loader::{
     LoaderInstaller, ProgressFn, no_progress,
@@ -53,7 +53,8 @@ pub use auth::microsoft::{
 pub use auth::session::join_server;
 
 pub use mods::detector::{
-    detect_mods, read_mod_icon, read_mod_info, DependencyKind, ModDependency, ModInfo, ModLoader,
+    detect_mods, jar_dependencies, read_mod_icon, read_mod_info, DependencyKind, JarDependencies,
+    ModDependency, ModInfo, ModLoader,
 };
 pub use mods::dependencies::{
     inspect_mod_dependencies, DependencyProvider, DependencyStatus, ModDependencyEdge,

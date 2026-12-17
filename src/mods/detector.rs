@@ -195,24 +195,86 @@ fn read_json(archive: &mut zip::ZipArchive<impl Read + Seek>, name: &str) -> Opt
     })
 }
 
-pub(super) fn provided_mod_ids(path: &Path, info: &ModInfo) -> Vec<(String, String)> {
+/// Mod IDs a jar provides, itself or through the jars nested in it, and what it needs.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct JarDependencies {
+    pub provided: Vec<String>,
+    /// Dependencies of the jar and of every nested jar, without those the jar provides.
+    pub dependencies: Vec<ModDependency>,
+}
+
+/// Read what a mod jar provides and depends on, including nested (jar-in-jar) mods.
+pub fn jar_dependencies(path: &Path) -> Option<JarDependencies> {
+    let info = read_mod_info(path)?;
+    let (ids, dependencies) = jar_contents(path, &info);
+    Some(JarDependencies {
+        provided: ids.into_keys().collect(),
+        dependencies,
+    })
+}
+
+pub(super) fn jar_contents(
+    path: &Path,
+    info: &ModInfo,
+) -> (std::collections::BTreeMap<String, String>, Vec<ModDependency>) {
     let mut ids = std::collections::BTreeMap::from([(info.mod_id.clone(), info.version.clone())]);
+    let mut dependencies = info.dependencies.clone();
     if let Ok(mut jar) = File::open(path).and_then(|file| {
         zip::ZipArchive::new(file).map_err(std::io::Error::other)
     }) {
-        collect_provided_ids(&mut jar, &mut ids, 0, &mut (64 * 1024 * 1024));
+        collect_provided_ids(&mut jar, &mut ids, &mut dependencies, 0, &mut (64 * 1024 * 1024));
     }
-    ids.into_iter().collect()
+    (ids.clone(), merge_dependencies(dependencies, &ids))
+}
+
+fn merge_dependencies(
+    dependencies: Vec<ModDependency>,
+    provided: &std::collections::BTreeMap<String, String>,
+) -> Vec<ModDependency> {
+    let provided: std::collections::HashSet<String> =
+        provided.keys().map(|id| id.to_ascii_lowercase()).collect();
+    let mut merged: Vec<ModDependency> = Vec::new();
+    for dependency in dependencies {
+        let id = dependency.mod_id.to_ascii_lowercase();
+        if dependency.kind != DependencyKind::Incompatible && provided.contains(&id) {
+            continue;
+        }
+        match merged.iter_mut().find(|existing| {
+            existing.mod_id.eq_ignore_ascii_case(&id) && (existing.kind == DependencyKind::Incompatible) == (dependency.kind == DependencyKind::Incompatible)
+        }) {
+            Some(existing) => {
+                if dependency.kind == DependencyKind::Required {
+                    existing.kind = DependencyKind::Required;
+                    if existing.version.is_none() {
+                        existing.version = dependency.version;
+                    }
+                }
+            }
+            None => merged.push(dependency),
+        }
+    }
+    merged
 }
 
 fn collect_provided_ids(
     archive: &mut zip::ZipArchive<impl Read + Seek>,
     ids: &mut std::collections::BTreeMap<String, String>,
+    dependencies: &mut Vec<ModDependency>,
     depth: u8,
     budget: &mut u64,
 ) {
     if depth > 3 {
         return;
+    }
+    if depth > 0 {
+        let meta = read_fabric(archive)
+            .or_else(|| read_quilt(archive))
+            .or_else(|| read_mods_toml(archive, "META-INF/neoforge.mods.toml", ModLoader::NeoForge))
+            .or_else(|| read_mods_toml(archive, "META-INF/mods.toml", ModLoader::Forge));
+        if let Some(meta) = meta {
+            dependencies.extend(meta.dependencies);
+        }
     }
     let metadata = read_json(archive, "fabric.mod.json").or_else(|| {
         read_json(archive, "quilt.mod.json")?.get("quilt_loader").cloned()
@@ -270,7 +332,7 @@ fn collect_provided_ids(
             continue;
         }
         if let Ok(mut nested) = zip::ZipArchive::new(Cursor::new(bytes)) {
-            collect_provided_ids(&mut nested, ids, depth + 1, budget);
+            collect_provided_ids(&mut nested, ids, dependencies, depth + 1, budget);
         }
     }
 }
@@ -336,7 +398,7 @@ fn json_version_req(value: &Json) -> Option<String> {
     }
 }
 
-fn read_fabric(archive: &mut Jar) -> Option<Meta> {
+fn read_fabric(archive: &mut zip::ZipArchive<impl Read + Seek>) -> Option<Meta> {
     let json = read_json(archive, "fabric.mod.json")?;
     let mod_id = json_str(&json, "id")?;
     let contact = json.get("contact");
@@ -379,7 +441,7 @@ fn read_fabric(archive: &mut Jar) -> Option<Meta> {
     })
 }
 
-fn read_quilt(archive: &mut Jar) -> Option<Meta> {
+fn read_quilt(archive: &mut zip::ZipArchive<impl Read + Seek>) -> Option<Meta> {
     let json = read_json(archive, "quilt.mod.json")?;
     let loader = json.get("quilt_loader")?;
     let mod_id = json_str(loader, "id")?;
@@ -450,7 +512,7 @@ fn toml_str(value: &Toml, key: &str) -> Option<String> {
 }
 
 /// `${file.jarVersion}` lives in MANIFEST.MF as Implementation-Version.
-fn manifest_version(archive: &mut Jar) -> Option<String> {
+fn manifest_version(archive: &mut zip::ZipArchive<impl Read + Seek>) -> Option<String> {
     let manifest = read_text(archive, "META-INF/MANIFEST.MF")?;
     manifest.lines().find_map(|line| {
         let value = line.strip_prefix("Implementation-Version:")?;
@@ -458,7 +520,7 @@ fn manifest_version(archive: &mut Jar) -> Option<String> {
     })
 }
 
-fn read_mods_toml(archive: &mut Jar, file: &str, default_loader: ModLoader) -> Option<Meta> {
+fn read_mods_toml(archive: &mut zip::ZipArchive<impl Read + Seek>, file: &str, default_loader: ModLoader) -> Option<Meta> {
     let content = read_text(archive, file)?;
     let parsed: Toml = toml::from_str(&content).ok()?;
     let first = parsed.get("mods")?.as_array()?.first()?;
