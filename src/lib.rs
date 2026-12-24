@@ -90,6 +90,9 @@ pub use modpack::hmclpack::{
     install_hmcl_pack, install_hmcl_pack_files, install_mcbbs_pack, install_mcbbs_pack_files,
     read_hmcl_pack, read_mcbbs_manifest, HmclManifest, HmclPack, HmclVersionJson, McbbsManifest,
 };
+pub use modpack::mmcpack::{
+    install_mmc_pack, install_mmc_pack_files, read_mmc_pack, MmcComponent, MmcPack, MmcPackJson,
+};
 pub use modpack::ftbpack::{
     fetch_ftb_version_manifest, get_ftb_pack, install_ftb_pack, install_ftb_pack_files,
     FtbCurseForgeRef, FtbFile, FtbPack, FtbTarget, FtbVersion, FtbVersionManifest,

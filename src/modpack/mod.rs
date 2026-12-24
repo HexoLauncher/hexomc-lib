@@ -1,5 +1,6 @@
 //! Modpack installation: Modrinth (`.mrpack`), CurseForge (`manifest.json` zip), HMCL
-//! (`modpack.json` or `mcbbs.packmeta` zip) and ATLauncher and FTB (online packs).
+//! (`modpack.json` or `mcbbs.packmeta` zip), MultiMC / Prism Launcher instance exports
+//! (`mmc-pack.json` zip) and ATLauncher and FTB (online packs).
 //!
 //! Every format follows the same flow: parse the pack, install vanilla + the loader via
 //! `install_with_loader`, extract overrides/configs into `instance/{name}/.minecraft`,
@@ -11,6 +12,7 @@ pub mod atpack;
 pub mod cfpack;
 pub mod ftbpack;
 pub mod hmclpack;
+pub mod mmcpack;
 pub mod mrpack;
 mod source;
 mod state;
@@ -76,6 +78,9 @@ pub enum ModpackFormat {
     Hmcl,
     /// MCBBS format exported by HMCL (`mcbbs.packmeta` + `overrides/`).
     Mcbbs,
+    /// MultiMC / Prism Launcher instance export (`mmc-pack.json` + `instance.cfg` +
+    /// `.minecraft/`), at the archive root or inside one top-level folder.
+    MultiMc,
 }
 
 /// A file that could not be downloaded automatically (CurseForge files whose authors
@@ -113,7 +118,8 @@ pub struct ModpackUpdateResult {
 ///
 /// MCBBS packs usually also ship a CurseForge `manifest.json` for compatibility. When
 /// that manifest lists CurseForge files the pack is treated as CurseForge so the files
-/// get downloaded; otherwise `mcbbs.packmeta` wins.
+/// get downloaded; otherwise `mcbbs.packmeta` wins. MultiMC / Prism exports are checked
+/// last, since their `mmc-pack.json` may sit inside a top-level folder.
 pub async fn detect_modpack_format(pack_path: &Path) -> Result<ModpackFormat> {
     let pack_path = pack_path.to_path_buf();
     tokio::task::spawn_blocking(move || {
@@ -137,6 +143,8 @@ pub async fn detect_modpack_format(pack_path: &Path) -> Result<ModpackFormat> {
             Ok(ModpackFormat::CurseForge)
         } else if has(&archive, hmclpack::HMCL_MANIFEST_FILE) {
             Ok(ModpackFormat::Hmcl)
+        } else if mmcpack::find_root(mmcpack::archive_names(&archive)).is_some() {
+            Ok(ModpackFormat::MultiMc)
         } else {
             Err(HexoError::Other(format!(
                 "unrecognized modpack format: {}",
@@ -275,6 +283,9 @@ async fn apply_archive(
                 }
                 ModpackFormat::Mcbbs => {
                     hmclpack::install_mcbbs_pack_files(pack_path, "staged", &base, progress).await
+                }
+                ModpackFormat::MultiMc => {
+                    mmcpack::install_mmc_pack_files(pack_path, "staged", &base, progress).await
                 }
             }
         },

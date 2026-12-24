@@ -88,13 +88,16 @@ pub async fn install_neoforge_with_progress(
     .await
 }
 
-/// "1.21.1" -> "21.1.", "1.21" -> "21."
+/// "1.21.1" -> "21.1.", "1.21" -> "21.0.". Year-based versions keep the full game version
+/// with a zero patch: "26.1.2" -> "26.1.2.", "26.1" -> "26.1.0.".
 fn mc_version_to_neoforge_prefix(mc_version: &str) -> String {
     let parts: Vec<&str> = mc_version.split('.').collect();
-    if parts.len() >= 3 {
+    if parts.len() >= 2 && parts[0] != "1" {
+        format!("{}.{}.{}.", parts[0], parts[1], parts.get(2).unwrap_or(&"0"))
+    } else if parts.len() >= 3 {
         format!("{}.{}.", parts[1], parts[2])
     } else if parts.len() == 2 {
-        format!("{}.", parts[1])
+        format!("{}.0.", parts[1])
     } else {
         String::new()
     }
@@ -135,7 +138,13 @@ mod tests {
 
     #[test]
     fn prefix_two_part_version() {
-        assert_eq!(mc_version_to_neoforge_prefix("1.21"), "21.");
+        assert_eq!(mc_version_to_neoforge_prefix("1.21"), "21.0.");
+    }
+
+    #[test]
+    fn prefix_year_based_version() {
+        assert_eq!(mc_version_to_neoforge_prefix("26.1.2"), "26.1.2.");
+        assert_eq!(mc_version_to_neoforge_prefix("26.1"), "26.1.0.");
     }
 
     #[test]

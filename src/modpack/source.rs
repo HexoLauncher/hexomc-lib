@@ -1,6 +1,6 @@
 use std::path::{Path, PathBuf};
 
-use super::{atpack, cfpack, detect_modpack_format, ftbpack, hmclpack, mrpack, state};
+use super::{atpack, cfpack, detect_modpack_format, ftbpack, hmclpack, mmcpack, mrpack, state};
 use super::{ModpackFormat, ModpackInfo};
 use crate::browse::{Browser, Platform, ProjectKind, ProjectVersion, VersionFilter};
 use crate::download::{download_file, DownloadTask};
@@ -39,12 +39,20 @@ pub async fn inspect_modpack(path: &Path) -> Result<ModpackPreview> {
         }
         ModpackFormat::Hmcl => (
             hmclpack::read_hmcl_pack(path).await?.info()?,
-            count_zip_files(path, "minecraft/", Some("minecraft/pack.json")).await?,
+            count_zip_files(path, "minecraft/".into(), Some("minecraft/pack.json")).await?,
         ),
         ModpackFormat::Mcbbs => (
             hmclpack::read_mcbbs_manifest(path).await?.info()?,
-            count_zip_files(path, "overrides/", None).await?,
+            count_zip_files(path, "overrides/".into(), None).await?,
         ),
+        ModpackFormat::MultiMc => {
+            let pack = mmcpack::read_mmc_pack(path).await?;
+            let file_count = match &pack.game_dir {
+                Some(dir) => count_zip_files(path, format!("{dir}/"), None).await?,
+                None => 0,
+            };
+            (pack.info()?, file_count)
+        }
     };
     Ok(ModpackPreview {
         format,
@@ -55,7 +63,7 @@ pub async fn inspect_modpack(path: &Path) -> Result<ModpackPreview> {
 
 async fn count_zip_files(
     path: &Path,
-    prefix: &'static str,
+    prefix: String,
     skip: Option<&'static str>,
 ) -> Result<usize> {
     let path = path.to_owned();
@@ -64,7 +72,7 @@ async fn count_zip_files(
         let mut count = 0;
         for name in archive.file_names() {
             let name = name?;
-            if name.starts_with(prefix) && !name.ends_with('/') && Some(name.as_ref()) != skip {
+            if name.starts_with(&prefix) && !name.ends_with('/') && Some(name.as_ref()) != skip {
                 count += 1;
             }
         }
